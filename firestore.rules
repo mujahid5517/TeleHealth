@@ -1,0 +1,859 @@
+rules_version = '2';
+
+/**
+ * TeleHealth Firestore security rules.
+ *
+ * Design notes / assumptions:
+ * - Field names mirror app/src/main/java/com/jetbase/telehealth/data/Models.kt exactly.
+ * - All privileged transitions (doctor verification, appointment confirmation) are
+ *   performed by Cloud Functions with the Admin SDK, which bypasses these rules.
+ * - Booking/rescheduling is an atomic client transaction: the patient/doctor writes
+ *   the availability slot and the appointment together. Rules use getAfter() to make
+ *   sure a slot can only be marked unavailable when the matching appointment exists
+ *   in the same transaction. A doctor may still manage unbooked slots normally.
+ * - Treatment permission is materialized in users/{patientId}/doctorAuthorizations/
+ *   {doctorId}. Firestore rules cannot query appointments, so the client must create
+ *   this document when consent is given (and delete it to revoke). An authorization
+ *   with source == 'appointment' additionally references a real confirmed/completed
+ *   appointment, so appointment-derived access is checked without a query.
+ * - Appointment notifications may be written for the other participant only when
+ *   they reference an appointment the caller participates in and use an approved
+ *   title. The meeting room id is never stored in a notification.
+ * - Doctor-initiated deletion of medical records is intentionally denied here even
+ *   though an older client path attempts it; only the patient owner may delete.
+ */
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ---------------------------------------------------------------- helpers
+
+    function isSignedIn() {
+      return request.auth != null && request.auth.uid != null;
+    }
+
+    function isSelf(uid) {
+      return isSignedIn() && request.auth.uid == uid;
+    }
+
+    function userPath(uid) {
+      return /databases/$(database)/documents/users/$(uid);
+    }
+
+    function doctorPath(uid) {
+      return /databases/$(database)/documents/doctors/$(uid);
+    }
+
+    function appointmentPath(appointmentId) {
+      return /databases/$(database)/documents/appointments/$(appointmentId);
+    }
+
+    function slotPath(doctorId, slotId) {
+      return /databases/$(database)/documents/doctors/$(doctorId)/availability/$(slotId);
+    }
+
+    function authPath(patientId, doctorId) {
+      return /databases/$(database)/documents/users/$(patientId)/doctorAuthorizations/$(doctorId);
+    }
+
+    function userExists(uid) {
+      return exists(userPath(uid));
+    }
+
+    function userData(uid) {
+      return get(userPath(uid)).data;
+    }
+
+    function isAdmin() {
+      return isSignedIn() && userExists(request.auth.uid) &&
+        userData(request.auth.uid).role == 'admin';
+    }
+
+    function isDoctorRole(role) {
+      return role == 'doctor' || role == 'admin';
+    }
+
+    function isPatientProfile(uid) {
+      return userExists(uid) && userData(uid).role == 'patient';
+    }
+
+    function isDoctorProfile(uid) {
+      return exists(doctorPath(uid)) && get(doctorPath(uid)).data.uid == uid;
+    }
+
+    function isVerifiedDoctor(uid) {
+      return isDoctorProfile(uid) &&
+        get(doctorPath(uid)).data.verified == true &&
+        get(doctorPath(uid)).data.active == true &&
+        userExists(uid) && isDoctorRole(userData(uid).role);
+    }
+
+    function isDoctorOwnerVerified(doctorId) {
+      return isSelf(doctorId) && isVerifiedDoctor(doctorId);
+    }
+
+    function isBlank(value) {
+      return value == null || (value is string && value.size() == 0);
+    }
+
+    function isParticipant(data) {
+      return isSignedIn() &&
+        (request.auth.uid == data.patientId || request.auth.uid == data.doctorId);
+    }
+
+    function isTerminalStatus(status) {
+      return status == 'cancelled' || status == 'completed';
+    }
+
+    function approvedAppointmentNotificationTitle(title) {
+      return title in [
+        'Appointment requested', 'New appointment request',
+        'Appointment rescheduled', 'Appointment cancelled', 'Consultation completed'
+      ];
+    }
+
+    // Allows an appointment participant to notify the other participant inside a
+    // booking/reschedule/cancel transaction (or after a server-side confirmation).
+    // Content is restricted to fixed titles; the reference must resolve to an
+    // appointment that includes the caller via getAfter().
+    function validAppointmentNotification(userId, data) {
+      return isSignedIn() && request.auth.uid != userId &&
+        data.get('type', '') == 'appointment' &&
+        data.get('route', '') == 'appointments' &&
+        approvedAppointmentNotificationTitle(data.get('title', '')) &&
+        data.get('referenceId', '') is string &&
+        data.get('referenceId', '').size() > 0 &&
+        existsAfter(appointmentPath(data.get('referenceId', ''))) &&
+        isParticipant(getAfter(appointmentPath(data.get('referenceId', ''))).data);
+    }
+
+    // A materialized authorization may point at a real appointment instead of
+    // being an explicit consent grant. Rules cannot query appointments, so the
+    // authorization document carries the appointment id.
+    function appointmentGrantValid(patientId, appointmentId) {
+      return appointmentId is string && appointmentId.size() > 0 &&
+        exists(appointmentPath(appointmentId)) &&
+        get(appointmentPath(appointmentId)).data.patientId == patientId &&
+        get(appointmentPath(appointmentId)).data.doctorId == request.auth.uid &&
+        get(appointmentPath(appointmentId)).data.status in ['confirmed', 'completed'];
+    }
+
+    function validManualGrant(patientId, doctorId, data) {
+      return data.keys().hasAll(['id', 'doctorId', 'createdAt']) &&
+        data.keys().hasOnly([
+          'id', 'doctorId', 'patientId', 'doctorName', 'createdAt',
+          'source', 'appointmentId', 'active'
+        ]) &&
+        data.id == doctorId && data.doctorId == doctorId &&
+        data.doctorId != patientId &&
+        data.get('patientId', patientId) == patientId &&
+        data.get('active', true) == true &&
+        data.get('source', 'manual') == 'manual' &&
+        isBlank(data.get('appointmentId', '')) &&
+        data.createdAt is int &&
+        isVerifiedDoctor(doctorId);
+    }
+
+    function validAppointmentGrant(patientId, doctorId, data) {
+      return isSignedIn() && request.auth.uid == doctorId &&
+        isVerifiedDoctor(doctorId) &&
+        data.keys().hasAll([
+          'id', 'doctorId', 'patientId', 'createdAt', 'source', 'appointmentId'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'doctorId', 'patientId', 'doctorName', 'createdAt',
+          'source', 'appointmentId', 'active'
+        ]) &&
+        data.id == doctorId && data.doctorId == doctorId &&
+        data.doctorId != patientId && data.patientId == patientId &&
+        data.get('active', true) == true && data.source == 'appointment' &&
+        appointmentGrantValid(patientId, data.appointmentId) &&
+        data.createdAt is int;
+    }
+
+    function hasTreatmentPermission(patientId) {
+      return isSignedIn() &&
+        isVerifiedDoctor(request.auth.uid) &&
+        exists(authPath(patientId, request.auth.uid)) &&
+        get(authPath(patientId, request.auth.uid)).data.doctorId == request.auth.uid &&
+        get(authPath(patientId, request.auth.uid)).data.get('active', true) == true &&
+        (
+          get(authPath(patientId, request.auth.uid)).data.get('source', 'manual') != 'appointment' ||
+          appointmentGrantValid(
+            patientId,
+            get(authPath(patientId, request.auth.uid)).data.get('appointmentId', '')
+          )
+        );
+    }
+
+    function validMedicalDocumentUrl(url, patientId) {
+      return url == '' ||
+        url.matches('.*users(?:/|%2[Ff])' + patientId + '(?:/|%2[Ff])medical(?:/|%2[Ff]).*');
+    }
+
+    function validMedicalMime(mime) {
+      return mime == '' || mime == 'application/pdf' || mime.matches('image/[A-Za-z0-9.+-]+');
+    }
+
+    function validMedicalAttachment(url, mime, patientId) {
+      return validMedicalDocumentUrl(url, patientId) && (url == '' || validMedicalMime(mime));
+    }
+
+    function appointmentIdentityUnchanged() {
+      return request.resource.data.id == resource.data.id &&
+        request.resource.data.patientId == resource.data.patientId &&
+        request.resource.data.doctorId == resource.data.doctorId &&
+        request.resource.data.patientName == resource.data.patientName &&
+        request.resource.data.doctorName == resource.data.doctorName &&
+        request.resource.data.fee == resource.data.fee &&
+        request.resource.data.reason == resource.data.reason &&
+        request.resource.data.createdAt == resource.data.createdAt;
+    }
+
+    function conversationIdentityUnchanged() {
+      return request.resource.data.id == resource.data.id &&
+        request.resource.data.patientId == resource.data.patientId &&
+        request.resource.data.doctorId == resource.data.doctorId &&
+        request.resource.data.participantIds == resource.data.participantIds;
+    }
+
+    function otherConversationParticipant() {
+      return request.auth.uid == resource.data.patientId
+        ? resource.data.doctorId
+        : resource.data.patientId;
+    }
+
+    // Metadata updates: message send increments the other participant's unread
+    // count; markConversationRead resets the caller's own count to zero.
+    function validConversationUpdate() {
+      return isSignedIn() && isParticipant(resource.data) &&
+        request.resource.data.keys().hasOnly([
+          'id', 'patientId', 'doctorId', 'participantIds', 'lastMessage',
+          'lastMessageAt', 'unreadCounts', 'updatedAt'
+        ]) &&
+        conversationIdentityUnchanged() &&
+        request.resource.data.lastMessage is string &&
+        request.resource.data.lastMessage.size() <= 2000 &&
+        request.resource.data.unreadCounts is map &&
+        request.resource.data.unreadCounts.get(resource.data.patientId, 0) is int &&
+        request.resource.data.unreadCounts.get(resource.data.doctorId, 0) is int &&
+        request.resource.data.unreadCounts.get(request.auth.uid, 0) >= 0 &&
+        request.resource.data.unreadCounts.get(otherConversationParticipant(), 0) >= 0 &&
+        request.resource.data.unreadCounts.get(otherConversationParticipant(), 0) <=
+          resource.data.unreadCounts.get(otherConversationParticipant(), 0) + 1 &&
+        (
+          request.resource.data.unreadCounts.get(otherConversationParticipant(), 0) ==
+              resource.data.unreadCounts.get(otherConversationParticipant(), 0) + 1
+            ? request.resource.data.lastMessageAt >= resource.data.get('lastMessageAt', 0)
+            : request.resource.data.unreadCounts.get(request.auth.uid, 0) == 0 &&
+              request.resource.data.lastMessageAt == resource.data.get('lastMessageAt', 0)
+        );
+    }
+
+    // ------------------------------------------------------------------ users
+
+    match /users/{userId} {
+      // Self, admin, and a minimal public read of verified doctor profiles. The
+      // doctors collection remains the preferred directory for discovery.
+      allow get: if isSelf(userId) || isAdmin() ||
+        (
+          resource.data.role in ['doctor', 'admin'] &&
+          resource.data.verified == true &&
+          isDoctorProfile(userId) &&
+          get(doctorPath(userId)).data.verified == true &&
+          get(doctorPath(userId)).data.active == true
+        );
+      allow list: if isAdmin();
+
+      allow create: if isSelf(userId) &&
+        request.resource.data.keys().hasAll([
+          'uid', 'fullName', 'email', 'phone', 'role', 'verified', 'createdAt', 'updatedAt'
+        ]) &&
+        request.resource.data.keys().hasOnly([
+          'uid', 'fullName', 'email', 'phone', 'role', 'verified', 'specialization',
+          'licenseNumber', 'qualifications', 'bio', 'clinicId', 'city', 'createdAt', 'updatedAt'
+        ]) &&
+        request.resource.data.uid == userId &&
+        request.resource.data.role in ['patient', 'doctor'] &&
+        request.resource.data.verified == false &&
+        request.resource.data.fullName is string && request.resource.data.fullName.size() > 0 &&
+        request.resource.data.email is string &&
+        request.resource.data.phone is string &&
+        request.resource.data.createdAt is int &&
+        request.resource.data.updatedAt is int;
+
+      // updateProfile() re-sends role/verified unchanged via set(merge), so those
+      // keys are permitted only when their values do not change. Only an admin
+      // may actually change role or verification state.
+      allow update: if request.resource.data.keys().hasOnly([
+        'uid', 'fullName', 'email', 'phone', 'role', 'verified', 'specialization',
+        'licenseNumber', 'qualifications', 'bio', 'clinicId', 'city', 'createdAt', 'updatedAt'
+      ]) &&
+        request.resource.data.uid == userId &&
+        request.resource.data.email == resource.data.email &&
+        request.resource.data.createdAt == resource.data.createdAt &&
+        request.resource.data.fullName is string && request.resource.data.fullName.size() > 0 &&
+        (
+          isAdmin() ||
+          (
+            isSelf(userId) &&
+            request.resource.data.role == resource.data.role &&
+            request.resource.data.verified == resource.data.verified
+          )
+        );
+
+      allow delete: if isAdmin();
+
+      // ------------------------------ doctorAuthorizations (treatment consent)
+
+      match /doctorAuthorizations/{doctorId} {
+        allow get: if isSelf(userId) || isAdmin() ||
+          (isSignedIn() && doctorId == request.auth.uid);
+        allow list: if isSelf(userId) || isAdmin();
+        // Patient-controlled explicit consent, or appointment-derived consent
+        // materialized by a verified treating doctor. Both are replaceable only
+        // with another valid grant of the same kind.
+        allow create, update: if
+          (isSelf(userId) && validManualGrant(userId, doctorId, request.resource.data)) ||
+          validAppointmentGrant(userId, doctorId, request.resource.data);
+        allow delete: if isSelf(userId) ||
+          (isSignedIn() && request.auth.uid == doctorId && resource.data.source == 'appointment');
+      }
+
+      // ---------------------------------------------------- emergency contacts
+
+      match /emergency_contacts/{contactId} {
+        allow read: if isSelf(userId);
+        allow create: if isSelf(userId) &&
+          request.resource.data.keys().hasAll(['id', 'userId', 'name', 'phone']) &&
+          request.resource.data.keys().hasOnly([
+            'id', 'userId', 'name', 'phone', 'relationship', 'createdAt'
+          ]) &&
+          request.resource.data.id == contactId &&
+          request.resource.data.userId == userId &&
+          request.resource.data.name is string && request.resource.data.name.size() > 0 &&
+          request.resource.data.phone is string &&
+          request.resource.data.phone.size() > 0 &&
+          request.resource.data.phone.size() <= 40;
+        allow update: if isSelf(userId) &&
+          request.resource.data.keys().hasOnly([
+            'id', 'userId', 'name', 'phone', 'relationship', 'createdAt'
+          ]) &&
+          request.resource.data.id == contactId && request.resource.data.userId == userId;
+        allow delete: if isSelf(userId);
+      }
+
+      // ---------------------------------------------------------- notifications
+
+      match /notifications/{notificationId} {
+        allow read: if isSelf(userId);
+        allow create: if
+          request.resource.data.keys().hasAll(['id', 'userId', 'type', 'title', 'body', 'createdAt']) &&
+          request.resource.data.keys().hasOnly([
+            'id', 'userId', 'type', 'title', 'body', 'route', 'referenceId', 'read', 'createdAt'
+          ]) &&
+          request.resource.data.id == notificationId &&
+          request.resource.data.userId == userId &&
+          request.resource.data.get('read', false) == false &&
+          request.resource.data.title is string && request.resource.data.title.size() <= 200 &&
+          request.resource.data.body is string && request.resource.data.body.size() <= 1000 &&
+          (
+            isSelf(userId) || validAppointmentNotification(userId, request.resource.data)
+          );
+        // Clients may only flip their own read flag and must not rewrite content.
+        allow update: if isSelf(userId) &&
+          request.resource.data.keys().hasOnly([
+            'id', 'userId', 'type', 'title', 'body', 'route', 'referenceId', 'read', 'createdAt'
+          ]) &&
+          request.resource.data.id == notificationId &&
+          request.resource.data.userId == userId &&
+          request.resource.data.type == resource.data.type &&
+          request.resource.data.title == resource.data.title &&
+          request.resource.data.body == resource.data.body &&
+          request.resource.data.route == resource.data.route &&
+          request.resource.data.referenceId == resource.data.referenceId &&
+          request.resource.data.createdAt == resource.data.createdAt &&
+          request.resource.data.read == true;
+        allow delete: if isSelf(userId);
+      }
+
+      // ------------------------------------------------------------- fcm tokens
+
+      match /fcm_tokens/{tokenId} {
+        allow read: if isSelf(userId);
+        allow create, update: if isSelf(userId) &&
+          request.resource.data.keys().hasOnly(['createdAt']) &&
+          request.resource.data.createdAt is int;
+        allow delete: if isSelf(userId);
+      }
+    }
+
+    // ----------------------------------------------------------------- doctors
+
+    match /doctors/{doctorId} {
+      // Public directory reads: only verified + active doctors. Owner and admin
+      // can see their own pending/unverified document.
+      allow read: if
+        (resource.data.verified == true && resource.data.active == true) ||
+        isSelf(doctorId) || isAdmin();
+
+      // Registration creates an unverified, inactive document. The user profile
+      // must already exist with the doctor role and be unverified.
+      allow create: if isSelf(doctorId) &&
+        request.resource.data.keys().hasAll([
+          'uid', 'name', 'specialization', 'verified', 'active', 'createdAt', 'availableSlots'
+        ]) &&
+        request.resource.data.keys().hasOnly([
+          'uid', 'name', 'specialization', 'qualifications', 'bio', 'fee', 'rating',
+          'reviewCount', 'clinicId', 'clinicName', 'city', 'latitude', 'longitude',
+          'verified', 'active', 'availableSlots', 'photoUrl', 'createdAt'
+        ]) &&
+        request.resource.data.uid == doctorId &&
+        request.resource.data.verified == false &&
+        request.resource.data.active == false &&
+        request.resource.data.availableSlots == 0 &&
+        request.resource.data.name is string && request.resource.data.name.size() > 0 &&
+        request.resource.data.createdAt is int &&
+        userExists(doctorId) && userData(doctorId).role == 'doctor' &&
+        userData(doctorId).verified == false;
+
+      allow update: if request.resource.data.keys().hasOnly([
+        'uid', 'name', 'specialization', 'qualifications', 'bio', 'fee', 'rating',
+        'reviewCount', 'clinicId', 'clinicName', 'city', 'latitude', 'longitude',
+        'verified', 'active', 'availableSlots', 'photoUrl', 'createdAt'
+      ]) &&
+        request.resource.data.uid == doctorId &&
+        request.resource.data.createdAt == resource.data.createdAt &&
+        request.resource.data.rating == resource.data.rating &&
+        request.resource.data.reviewCount == resource.data.reviewCount &&
+        (
+          isAdmin() ||
+          (
+            isSelf(doctorId) && isDoctorProfile(doctorId) &&
+            request.resource.data.verified == resource.data.verified &&
+            request.resource.data.active == resource.data.active
+          )
+        );
+
+      allow delete: if isAdmin();
+
+      // ------------------------------------------------------------- availability
+
+      match /availability/{slotId} {
+        allow read: if isSignedIn();
+
+        allow create: if isDoctorOwnerVerified(doctorId) &&
+          request.resource.data.keys().hasAll([
+            'id', 'doctorId', 'startAt', 'endAt', 'available', 'appointmentId'
+          ]) &&
+          request.resource.data.keys().hasOnly([
+            'id', 'doctorId', 'startAt', 'endAt', 'available', 'appointmentId'
+          ]) &&
+          request.resource.data.id == slotId &&
+          request.resource.data.doctorId == doctorId &&
+          request.resource.data.available == true &&
+          isBlank(request.resource.data.appointmentId) &&
+          request.resource.data.startAt > request.time.toMillis() &&
+          request.resource.data.endAt > request.resource.data.startAt;
+
+        // Doctor edits/deletes of unbooked slots, plus the narrow transaction
+        // exceptions that let appointment participants book or release a slot.
+        allow update: if isSignedIn() &&
+          request.resource.data.keys().hasOnly([
+            'id', 'doctorId', 'startAt', 'endAt', 'available', 'appointmentId'
+          ]) &&
+          request.resource.data.id == slotId &&
+          request.resource.data.doctorId == doctorId &&
+          (
+            (
+              isDoctorOwnerVerified(doctorId) &&
+              resource.data.available == true && isBlank(resource.data.appointmentId) &&
+              request.resource.data.available == true &&
+              isBlank(request.resource.data.appointmentId) &&
+              request.resource.data.startAt > request.time.toMillis() &&
+              request.resource.data.endAt > request.resource.data.startAt
+            ) ||
+            (
+              // Initial booking by the patient, in the same transaction as the
+              // appointment create validated below.
+              isPatientProfile(request.auth.uid) &&
+              resource.data.available == true && isBlank(resource.data.appointmentId) &&
+              request.resource.data.available == false &&
+              request.resource.data.appointmentId is string &&
+              request.resource.data.appointmentId.size() > 0 &&
+              request.resource.data.startAt == resource.data.startAt &&
+              request.resource.data.endAt == resource.data.endAt &&
+              existsAfter(appointmentPath(request.resource.data.appointmentId)) &&
+              getAfter(appointmentPath(request.resource.data.appointmentId)).data.id ==
+                request.resource.data.appointmentId &&
+              getAfter(appointmentPath(request.resource.data.appointmentId)).data.patientId ==
+                request.auth.uid &&
+              getAfter(appointmentPath(request.resource.data.appointmentId)).data.doctorId ==
+                doctorId &&
+              getAfter(appointmentPath(request.resource.data.appointmentId)).data.slotId == slotId &&
+              getAfter(appointmentPath(request.resource.data.appointmentId)).data.status == 'requested'
+            ) ||
+            (
+              // Reschedule by either participant: the new slot is booked by the
+              // same transaction that moves the appointment to this slot.
+              resource.data.available == true && isBlank(resource.data.appointmentId) &&
+              request.resource.data.available == false &&
+              request.resource.data.appointmentId is string &&
+              request.resource.data.appointmentId.size() > 0 &&
+              request.resource.data.startAt == resource.data.startAt &&
+              request.resource.data.endAt == resource.data.endAt &&
+              existsAfter(appointmentPath(request.resource.data.appointmentId)) &&
+              isParticipant(getAfter(appointmentPath(request.resource.data.appointmentId)).data) &&
+              getAfter(appointmentPath(request.resource.data.appointmentId)).data.doctorId ==
+                doctorId &&
+              getAfter(appointmentPath(request.resource.data.appointmentId)).data.slotId == slotId &&
+              getAfter(appointmentPath(request.resource.data.appointmentId)).data.status == 'requested'
+            ) ||
+            (
+              // Release on cancel/reschedule: the old slot only becomes free
+              // when the appointment is closed or has moved to another slot.
+              resource.data.available == false &&
+              resource.data.appointmentId is string && resource.data.appointmentId.size() > 0 &&
+              request.resource.data.available == true &&
+              isBlank(request.resource.data.appointmentId) &&
+              request.resource.data.startAt == resource.data.startAt &&
+              request.resource.data.endAt == resource.data.endAt &&
+              existsAfter(appointmentPath(resource.data.appointmentId)) &&
+              isParticipant(getAfter(appointmentPath(resource.data.appointmentId)).data) &&
+              (
+                getAfter(appointmentPath(resource.data.appointmentId)).data.status == 'cancelled' ||
+                getAfter(appointmentPath(resource.data.appointmentId)).data.status == 'completed' ||
+                getAfter(appointmentPath(resource.data.appointmentId)).data.slotId != slotId
+              )
+            )
+          );
+
+        allow delete: if isDoctorOwnerVerified(doctorId) &&
+          resource.data.available == true && isBlank(resource.data.appointmentId);
+      }
+    }
+
+    // --------------------------------------------------------------- appointments
+
+    match /appointments/{appointmentId} {
+      allow read: if isSignedIn() && isParticipant(resource.data);
+
+      allow create: if isSignedIn() && isPatientProfile(request.auth.uid) &&
+        request.resource.data.keys().hasAll([
+          'id', 'patientId', 'doctorId', 'patientName', 'doctorName', 'slotId',
+          'startAt', 'endAt', 'status', 'reason', 'fee', 'meetingId',
+          'createdAt', 'updatedAt', 'cancellationReason'
+        ]) &&
+        request.resource.data.keys().hasOnly([
+          'id', 'patientId', 'doctorId', 'patientName', 'doctorName', 'slotId',
+          'startAt', 'endAt', 'status', 'reason', 'fee', 'meetingId',
+          'createdAt', 'updatedAt', 'cancellationReason'
+        ]) &&
+        request.resource.data.id == appointmentId &&
+        request.resource.data.patientId == request.auth.uid &&
+        request.resource.data.doctorId != request.auth.uid &&
+        isVerifiedDoctor(request.resource.data.doctorId) &&
+        request.resource.data.status == 'requested' &&
+        request.resource.data.startAt > request.time.toMillis() &&
+        request.resource.data.endAt > request.resource.data.startAt &&
+        request.resource.data.patientName == userData(request.auth.uid).fullName &&
+        request.resource.data.doctorName ==
+          get(doctorPath(request.resource.data.doctorId)).data.name &&
+        request.resource.data.fee == get(doctorPath(request.resource.data.doctorId)).data.fee &&
+        request.resource.data.reason is string && request.resource.data.reason.size() <= 2000 &&
+        request.resource.data.meetingId == null &&
+        request.resource.data.cancellationReason == '' &&
+        request.resource.data.createdAt is int && request.resource.data.updatedAt is int &&
+        exists(slotPath(request.resource.data.doctorId, request.resource.data.slotId)) &&
+        get(slotPath(request.resource.data.doctorId, request.resource.data.slotId)).data.doctorId ==
+          request.resource.data.doctorId &&
+        get(slotPath(request.resource.data.doctorId, request.resource.data.slotId)).data.startAt ==
+          request.resource.data.startAt &&
+        get(slotPath(request.resource.data.doctorId, request.resource.data.slotId)).data.endAt ==
+          request.resource.data.endAt &&
+        get(slotPath(request.resource.data.doctorId, request.resource.data.slotId)).data.available ==
+          true &&
+        isBlank(get(slotPath(request.resource.data.doctorId, request.resource.data.slotId)).data.appointmentId) &&
+        // The slot must be marked unavailable by this same transaction.
+        getAfter(slotPath(request.resource.data.doctorId, request.resource.data.slotId)).data.available ==
+          false &&
+        getAfter(slotPath(request.resource.data.doctorId, request.resource.data.slotId)).data.appointmentId ==
+          appointmentId;
+
+      allow update: if isSignedIn() && isParticipant(resource.data) &&
+        request.resource.data.keys().hasOnly([
+          'id', 'patientId', 'doctorId', 'patientName', 'doctorName', 'slotId',
+          'startAt', 'endAt', 'status', 'reason', 'fee', 'meetingId',
+          'createdAt', 'updatedAt', 'cancellationReason'
+        ]) &&
+        appointmentIdentityUnchanged() &&
+        !isTerminalStatus(resource.data.status) &&
+        // Confirmation/completion are server-only transitions performed by
+        // Cloud Functions with the Admin SDK; clients may only request,
+        // reschedule, or cancel.
+        request.resource.data.status in ['requested', 'cancelled'] &&
+        request.resource.data.updatedAt is int &&
+        // A meeting id is generated server-side; clients may only clear it.
+        (
+          request.resource.data.meetingId == null ||
+          request.resource.data.meetingId == resource.data.meetingId
+        ) &&
+        (
+          // Either participant cancels before a terminal state.
+          (
+            request.resource.data.status == 'cancelled' &&
+            resource.data.status in ['requested', 'confirmed'] &&
+            request.resource.data.slotId == resource.data.slotId &&
+            request.resource.data.startAt == resource.data.startAt &&
+            request.resource.data.endAt == resource.data.endAt &&
+            request.resource.data.cancellationReason is string &&
+            request.resource.data.cancellationReason.size() <= 500
+          ) ||
+          // Either participant reschedules to a new, atomically booked slot.
+          (
+            request.resource.data.status == 'requested' &&
+            resource.data.status in ['requested', 'confirmed'] &&
+            request.resource.data.meetingId == null &&
+            request.resource.data.slotId != resource.data.slotId &&
+            request.resource.data.cancellationReason == resource.data.cancellationReason &&
+            exists(slotPath(resource.data.doctorId, request.resource.data.slotId)) &&
+            get(slotPath(resource.data.doctorId, request.resource.data.slotId)).data.doctorId ==
+              resource.data.doctorId &&
+            get(slotPath(resource.data.doctorId, request.resource.data.slotId)).data.available ==
+              true &&
+            isBlank(get(slotPath(resource.data.doctorId, request.resource.data.slotId)).data.appointmentId) &&
+            getAfter(slotPath(resource.data.doctorId, request.resource.data.slotId)).data.available ==
+              false &&
+            getAfter(slotPath(resource.data.doctorId, request.resource.data.slotId)).data.appointmentId ==
+              appointmentId &&
+            request.resource.data.startAt ==
+              get(slotPath(resource.data.doctorId, request.resource.data.slotId)).data.startAt &&
+            request.resource.data.endAt ==
+              get(slotPath(resource.data.doctorId, request.resource.data.slotId)).data.endAt
+          ) ||
+          // Harmless metadata-only update by a participant.
+          (
+            request.resource.data.status == resource.data.status &&
+            request.resource.data.meetingId == resource.data.meetingId &&
+            request.resource.data.slotId == resource.data.slotId &&
+            request.resource.data.startAt == resource.data.startAt &&
+            request.resource.data.endAt == resource.data.endAt &&
+            request.resource.data.cancellationReason == resource.data.cancellationReason
+          )
+        );
+
+      allow delete: if isAdmin();
+    }
+
+    // -------------------------------------------------------------- conversations
+
+    match /conversations/{conversationId} {
+      allow read: if isSignedIn() && isParticipant(resource.data);
+
+      // startConversation() always writes '<patientId>_<doctorId>'.
+      allow create: if isSignedIn() &&
+        request.resource.data.keys().hasAll([
+          'id', 'patientId', 'doctorId', 'participantIds', 'lastMessage',
+          'lastMessageAt', 'unreadCounts', 'updatedAt'
+        ]) &&
+        request.resource.data.keys().hasOnly([
+          'id', 'patientId', 'doctorId', 'participantIds', 'lastMessage',
+          'lastMessageAt', 'unreadCounts', 'updatedAt'
+        ]) &&
+        request.resource.data.id == conversationId &&
+        conversationId ==
+          request.resource.data.patientId + '_' + request.resource.data.doctorId &&
+        request.resource.data.patientId != request.resource.data.doctorId &&
+        isParticipant(request.resource.data) &&
+        request.resource.data.participantIds is list &&
+        request.resource.data.participantIds.size() == 2 &&
+        request.resource.data.participantIds.hasAll([
+          request.resource.data.patientId, request.resource.data.doctorId
+        ]) &&
+        userExists(request.resource.data.patientId) &&
+        userData(request.resource.data.patientId).role == 'patient' &&
+        userExists(request.resource.data.doctorId) &&
+        isDoctorRole(userData(request.resource.data.doctorId).role) &&
+        request.resource.data.lastMessage == '' &&
+        request.resource.data.lastMessageAt == 0 &&
+        request.resource.data.unreadCounts is map &&
+        request.resource.data.updatedAt is int;
+
+      allow update: if validConversationUpdate();
+      allow delete: if isAdmin();
+
+      match /messages/{messageId} {
+        allow read: if isSignedIn() && exists(/databases/$(database)/documents/conversations/$(conversationId)) &&
+          isParticipant(get(/databases/$(database)/documents/conversations/$(conversationId)).data);
+
+        allow create: if isSignedIn() &&
+          exists(/databases/$(database)/documents/conversations/$(conversationId)) &&
+          isParticipant(get(/databases/$(database)/documents/conversations/$(conversationId)).data) &&
+          request.resource.data.keys().hasAll([
+            'id', 'conversationId', 'senderId', 'senderName', 'text', 'createdAt', 'readBy'
+          ]) &&
+          request.resource.data.keys().hasOnly([
+            'id', 'conversationId', 'senderId', 'senderName', 'text', 'createdAt', 'readBy'
+          ]) &&
+          request.resource.data.id == messageId &&
+          request.resource.data.conversationId == conversationId &&
+          request.resource.data.senderId == request.auth.uid &&
+          request.resource.data.text is string &&
+          request.resource.data.text.size() > 0 && request.resource.data.text.size() <= 2000 &&
+          request.resource.data.readBy is list && request.resource.data.readBy.size() == 0 &&
+          request.resource.data.createdAt is int;
+
+        // Chat history is append-only for clients.
+        allow update, delete: if false;
+      }
+    }
+
+    // ----------------------------------------------------------- medical records
+
+    match /medical_records/{recordId} {
+      allow read: if isSignedIn() &&
+        (isSelf(resource.data.patientId) || isAdmin() ||
+          hasTreatmentPermission(resource.data.patientId));
+
+      allow create: if isSignedIn() &&
+        request.resource.data.keys().hasAll([
+          'id', 'patientId', 'type', 'title', 'summary', 'body', 'documentUrl',
+          'documentName', 'mimeType', 'createdBy', 'createdByName', 'appointmentId', 'createdAt'
+        ]) &&
+        request.resource.data.keys().hasOnly([
+          'id', 'patientId', 'type', 'title', 'summary', 'body', 'documentUrl',
+          'documentName', 'mimeType', 'createdBy', 'createdByName', 'appointmentId', 'createdAt'
+        ]) &&
+        request.resource.data.id == recordId &&
+        request.resource.data.patientId is string &&
+        request.resource.data.patientId.size() > 0 &&
+        (isSelf(request.resource.data.patientId) ||
+          hasTreatmentPermission(request.resource.data.patientId)) &&
+        request.resource.data.createdBy == request.auth.uid &&
+        request.resource.data.type in ['note', 'prescription', 'consultation', 'lab_result', 'document'] &&
+        request.resource.data.title is string && request.resource.data.title.size() > 0 &&
+        request.resource.data.body is string &&
+        request.resource.data.documentUrl is string &&
+        request.resource.data.mimeType is string &&
+        validMedicalAttachment(
+          request.resource.data.documentUrl,
+          request.resource.data.mimeType,
+          request.resource.data.patientId
+        ) &&
+        request.resource.data.createdAt is int;
+
+      allow update: if isSignedIn() &&
+        request.resource.data.keys().hasOnly([
+          'id', 'patientId', 'type', 'title', 'summary', 'body', 'documentUrl',
+          'documentName', 'mimeType', 'createdBy', 'createdByName', 'appointmentId', 'createdAt'
+        ]) &&
+        request.resource.data.id == recordId &&
+        request.resource.data.patientId == resource.data.patientId &&
+        request.resource.data.documentUrl == resource.data.documentUrl &&
+        request.resource.data.mimeType == resource.data.mimeType &&
+        request.resource.data.createdBy == resource.data.createdBy &&
+        request.resource.data.createdAt == resource.data.createdAt &&
+        (isSelf(resource.data.patientId) ||
+          hasTreatmentPermission(resource.data.patientId));
+
+      // Only the patient owner may delete a record (and its document).
+      allow delete: if isSignedIn() && isSelf(resource.data.patientId);
+    }
+
+    // ------------------------------------------------------------ vital readings
+
+    match /vital_readings/{readingId} {
+      allow read: if isSignedIn() && isSelf(resource.data.userId);
+      allow create: if isSignedIn() &&
+        request.resource.data.keys().hasOnly([
+          'id', 'userId', 'type', 'heartRate', 'systolic', 'diastolic',
+          'recordedAt', 'source', 'note'
+        ]) &&
+        request.resource.data.id == readingId &&
+        request.resource.data.userId == request.auth.uid &&
+        request.resource.data.type in ['heart_rate', 'blood_pressure'] &&
+        request.resource.data.recordedAt is int &&
+        request.resource.data.note is string && request.resource.data.note.size() <= 2000;
+      allow update: if isSignedIn() && isSelf(resource.data.userId) &&
+        request.resource.data.userId == resource.data.userId &&
+        request.resource.data.id == readingId;
+      allow delete: if isSignedIn() && isSelf(resource.data.userId);
+    }
+
+    // --------------------------------------------------------------- medications
+
+    match /medications/{medicationId} {
+      allow read: if isSignedIn() && isSelf(resource.data.userId);
+      allow create: if isSignedIn() &&
+        request.resource.data.keys().hasOnly([
+          'id', 'userId', 'name', 'dosage', 'reminderTimes', 'startDate', 'endDate',
+          'enabled', 'timezone', 'instructions', 'createdAt'
+        ]) &&
+        request.resource.data.id == medicationId &&
+        request.resource.data.userId == request.auth.uid &&
+        request.resource.data.name is string && request.resource.data.name.size() > 0 &&
+        request.resource.data.dosage is string && request.resource.data.dosage.size() > 0 &&
+        request.resource.data.reminderTimes is list &&
+        request.resource.data.reminderTimes.size() > 0 &&
+        request.resource.data.createdAt is int;
+      allow update: if isSignedIn() && isSelf(resource.data.userId) &&
+        request.resource.data.userId == resource.data.userId &&
+        request.resource.data.id == medicationId;
+      allow delete: if isSignedIn() && isSelf(resource.data.userId);
+
+      match /doses/{doseId} {
+        allow read: if isSignedIn() &&
+          exists(/databases/$(database)/documents/medications/$(medicationId)) &&
+          isSelf(get(/databases/$(database)/documents/medications/$(medicationId)).data.userId);
+        allow create: if isSignedIn() &&
+          exists(/databases/$(database)/documents/medications/$(medicationId)) &&
+          isSelf(get(/databases/$(database)/documents/medications/$(medicationId)).data.userId) &&
+          request.resource.data.keys().hasOnly([
+            'id', 'medicationId', 'userId', 'medicationName', 'scheduledAt', 'takenAt', 'status'
+          ]) &&
+          request.resource.data.id == doseId &&
+          request.resource.data.medicationId == medicationId &&
+          request.resource.data.userId == request.auth.uid &&
+          request.resource.data.takenAt is int;
+        allow update, delete: if isSignedIn() &&
+          exists(/databases/$(database)/documents/medications/$(medicationId)) &&
+          isSelf(get(/databases/$(database)/documents/medications/$(medicationId)).data.userId);
+      }
+    }
+
+    // ----------------------------------------------------------- emergency alerts
+
+    match /emergency_alerts/{alertId} {
+      allow read: if isSignedIn() && isSelf(resource.data.userId);
+      allow create: if isSignedIn() &&
+        request.resource.data.keys().hasAll([
+          'id', 'userId', 'userName', 'latitude', 'longitude', 'locationUrl',
+          'message', 'contactsNotified', 'smsSent', 'createdAt'
+        ]) &&
+        request.resource.data.keys().hasOnly([
+          'id', 'userId', 'userName', 'latitude', 'longitude', 'locationUrl',
+          'message', 'contactsNotified', 'smsSent', 'createdAt'
+        ]) &&
+        request.resource.data.id == alertId &&
+        request.resource.data.userId == request.auth.uid &&
+        request.resource.data.locationUrl is string &&
+        request.resource.data.message is string &&
+        request.resource.data.message.size() <= 1000 &&
+        request.resource.data.createdAt is int;
+      // Alerts are immutable audit records; no client edits or deletions.
+      allow update, delete: if false;
+    }
+
+    // ------------------------------------------------------------------- clinics
+
+    match /clinics/{clinicId} {
+      allow read: if true;
+      allow create, update, delete: if isAdmin();
+    }
+
+    // ------------------------------------------------------------- default deny
+
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

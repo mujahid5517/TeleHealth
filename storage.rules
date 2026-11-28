@@ -1,0 +1,101 @@
+rules_version = '2';
+
+/**
+ * TeleHealth Cloud Storage rules.
+ *
+ * Medical documents live only at users/{uid}/medical/{file}, which mirrors
+ * FirebaseRepository.addMedicalRecord(). Uploads are restricted to the owner and
+ * to safe document MIME types up to 10 MB. Reads are allowed for the owner, an
+ * admin, or a doctor with a materialized treatment authorization in Firestore.
+ *
+ * Assumption: consent is stored in users/{patientId}/doctorAuthorizations/{doctorId}
+ * and is created/revoked by the patient through the repository. An authorization
+ * with source == 'appointment' must reference a real confirmed/completed
+ * appointment. Firestore rules cannot query, so the id is carried on the doc.
+ */
+service firebase.storage {
+  match /b/{bucket}/o {
+
+    function isSignedIn() {
+      return request.auth != null && request.auth.uid != null;
+    }
+
+    function isOwner(uid) {
+      return isSignedIn() && request.auth.uid == uid;
+    }
+
+    function userPath(uid) {
+      return /databases/(default)/documents/users/$(uid);
+    }
+
+    function authPath(patientId, doctorId) {
+      return /databases/(default)/documents/users/$(patientId)/doctorAuthorizations/$(doctorId);
+    }
+
+    function isAdmin() {
+      return isSignedIn() &&
+        firestore.exists(userPath(request.auth.uid)) &&
+        firestore.get(userPath(request.auth.uid)).data.role == 'admin';
+    }
+
+    function doctorPath(uid) {
+      return /databases/(default)/documents/doctors/$(uid);
+    }
+
+    function isVerifiedDoctor(uid) {
+      return isSignedIn() &&
+        firestore.exists(doctorPath(uid)) &&
+        firestore.get(doctorPath(uid)).data.verified == true &&
+        firestore.get(doctorPath(uid)).data.active == true &&
+        firestore.exists(userPath(uid)) &&
+        firestore.get(userPath(uid)).data.role in ['doctor', 'admin'];
+    }
+
+    function appointmentGrantValid(patientId, appointmentId) {
+      return appointmentId is string && appointmentId.size() > 0 &&
+        firestore.exists(/databases/(default)/documents/appointments/$(appointmentId)) &&
+        firestore.get(/databases/(default)/documents/appointments/$(appointmentId)).data.patientId ==
+          patientId &&
+        firestore.get(/databases/(default)/documents/appointments/$(appointmentId)).data.doctorId ==
+          request.auth.uid &&
+        firestore.get(/databases/(default)/documents/appointments/$(appointmentId)).data.status in
+          ['confirmed', 'completed'];
+    }
+
+    function hasTreatmentPermission(patientId) {
+      return isSignedIn() &&
+        isVerifiedDoctor(request.auth.uid) &&
+        firestore.exists(authPath(patientId, request.auth.uid)) &&
+        firestore.get(authPath(patientId, request.auth.uid)).data.doctorId == request.auth.uid &&
+        firestore.get(authPath(patientId, request.auth.uid)).data.get('active', true) == true &&
+        (
+          firestore.get(authPath(patientId, request.auth.uid)).data.get('source', 'manual') !=
+              'appointment' ||
+          appointmentGrantValid(
+            patientId,
+            firestore.get(authPath(patientId, request.auth.uid)).data.get('appointmentId', '')
+          )
+        );
+    }
+
+    function isSafeMedicalFile() {
+      return request.resource != null &&
+        request.resource.size <= 10 * 1024 * 1024 &&
+        request.resource.contentType != null &&
+        (
+          request.resource.contentType.matches('image/[A-Za-z0-9.+-]+') ||
+          request.resource.contentType == 'application/pdf'
+        );
+    }
+
+    match /users/{uid}/medical/{file} {
+      allow read: if isOwner(uid) || isAdmin() || hasTreatmentPermission(uid);
+      allow create, update: if isSafeMedicalFile() &&
+        (isOwner(uid) || hasTreatmentPermission(uid));
+      // Deletion carries no resource metadata; ownership is sufficient.
+      allow delete: if isOwner(uid);
+    }
+
+    // All other Storage paths are denied by default.
+  }
+}
