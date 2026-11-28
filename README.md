@@ -1,3 +1,4 @@
+<<<<<<< HEAD
 # TeleHealth
 
 A Firebase-backed telehealth Android app built with Kotlin and Jetpack Compose. The app supports patient and doctor workflows: discovery and appointments, secure video consultation, chat, medical records, vitals, medication reminders, a rule-based symptom checker, nearby facilities, SOS alerts, and notifications.
@@ -99,3 +100,6 @@ The following commands were run successfully in this workspace:
 - Health Connect requires the Health Connect app and runtime permissions.
 - The default Jitsi server is the public `https://meet.jit.si`; production deployments should use a private server and appropriate authentication.
 - No CI pipeline or instrumented UI tests are included in this scaffold.
+=======
+# TeleHealth
+>>>>>>> ba47f8fa87f8732ca759d03fa35f5454be70ad82
