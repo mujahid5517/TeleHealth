@@ -26,6 +26,11 @@ object Config {
     const val ROLE_PATIENT = "patient"
     const val ROLE_DOCTOR = "doctor"
     const val ROLE_ADMIN = "admin"
+    const val INITIAL_SUPER_ADMIN_UID = "fU9MUwHcKOMbEIBtH1bYLBiiNQy1"
+
+    const val VERIFICATION_PENDING = "PENDING"
+    const val VERIFICATION_APPROVED = "APPROVED"
+    const val VERIFICATION_REJECTED = "REJECTED"
 
     const val APPOINTMENT_REQUESTED = "requested"
     const val APPOINTMENT_CONFIRMED = "confirmed"
@@ -58,7 +63,7 @@ object Config {
     /** Public deployment URL only; tokens are issued by the server when a private deployment is used. */
     val JITSI_SERVER_URL: String = BuildConfig.JITSI_SERVER_URL
 
-    fun isDoctorRole(role: String): Boolean = role == ROLE_DOCTOR || role == ROLE_ADMIN
+    fun isDoctorRole(role: String): Boolean = role == ROLE_DOCTOR
 
     fun isTerminalAppointmentStatus(status: String): Boolean =
         status == APPOINTMENT_CANCELLED || status == APPOINTMENT_COMPLETED

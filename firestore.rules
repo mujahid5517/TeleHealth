@@ -63,13 +63,20 @@ service cloud.firestore {
       return get(userPath(uid)).data;
     }
 
+    function userExistsAfter(uid) {
+      return existsAfter(userPath(uid));
+    }
+
+    function userDataAfter(uid) {
+      return getAfter(userPath(uid)).data;
+    }
+
     function isAdmin() {
-      return isSignedIn() && userExists(request.auth.uid) &&
-        userData(request.auth.uid).role == 'admin';
+      return isSignedIn() && request.auth.token.admin == true;
     }
 
     function isDoctorRole(role) {
-      return role == 'doctor' || role == 'admin';
+      return role == 'doctor';
     }
 
     function isPatientProfile(uid) {
@@ -256,7 +263,7 @@ service cloud.firestore {
       // doctors collection remains the preferred directory for discovery.
       allow get: if isSelf(userId) || isAdmin() ||
         (
-          resource.data.role in ['doctor', 'admin'] &&
+          resource.data.role == 'doctor' &&
           resource.data.verified == true &&
           isDoctorProfile(userId) &&
           get(doctorPath(userId)).data.verified == true &&
@@ -270,11 +277,14 @@ service cloud.firestore {
         ]) &&
         request.resource.data.keys().hasOnly([
           'uid', 'fullName', 'email', 'phone', 'role', 'verified', 'specialization',
-          'licenseNumber', 'qualifications', 'bio', 'clinicId', 'city', 'createdAt', 'updatedAt'
+          'verificationStatus', 'licenseNumber', 'qualifications', 'yearsExperience', 'experienceRange', 'bio',
+          'clinicId', 'clinicName', 'city', 'createdAt', 'updatedAt'
         ]) &&
         request.resource.data.uid == userId &&
         request.resource.data.role in ['patient', 'doctor'] &&
         request.resource.data.verified == false &&
+        request.resource.data.get('verificationStatus', '') ==
+          (request.resource.data.role == 'doctor' ? 'PENDING' : '') &&
         request.resource.data.fullName is string && request.resource.data.fullName.size() > 0 &&
         request.resource.data.email is string &&
         request.resource.data.phone is string &&
@@ -286,7 +296,8 @@ service cloud.firestore {
       // may actually change role or verification state.
       allow update: if request.resource.data.keys().hasOnly([
         'uid', 'fullName', 'email', 'phone', 'role', 'verified', 'specialization',
-        'licenseNumber', 'qualifications', 'bio', 'clinicId', 'city', 'createdAt', 'updatedAt'
+        'verificationStatus', 'licenseNumber', 'qualifications', 'yearsExperience', 'experienceRange', 'bio',
+        'clinicId', 'clinicName', 'city', 'createdAt', 'updatedAt'
       ]) &&
         request.resource.data.uid == userId &&
         request.resource.data.email == resource.data.email &&
@@ -297,7 +308,9 @@ service cloud.firestore {
           (
             isSelf(userId) &&
             request.resource.data.role == resource.data.role &&
-            request.resource.data.verified == resource.data.verified
+            request.resource.data.verified == resource.data.verified &&
+            request.resource.data.get('verificationStatus', '') ==
+              resource.data.get('verificationStatus', '')
           )
         );
 
@@ -405,21 +418,23 @@ service cloud.firestore {
         request.resource.data.keys().hasOnly([
           'uid', 'name', 'specialization', 'qualifications', 'bio', 'fee', 'rating',
           'reviewCount', 'clinicId', 'clinicName', 'city', 'latitude', 'longitude',
-          'verified', 'active', 'availableSlots', 'photoUrl', 'createdAt'
+          'verified', 'verificationStatus', 'yearsExperience', 'experienceRange', 'active', 'availableSlots', 'photoUrl', 'createdAt'
         ]) &&
         request.resource.data.uid == doctorId &&
         request.resource.data.verified == false &&
+        request.resource.data.get('verificationStatus', 'PENDING') == 'PENDING' &&
         request.resource.data.active == false &&
         request.resource.data.availableSlots == 0 &&
         request.resource.data.name is string && request.resource.data.name.size() > 0 &&
         request.resource.data.createdAt is int &&
-        userExists(doctorId) && userData(doctorId).role == 'doctor' &&
-        userData(doctorId).verified == false;
+        userExistsAfter(doctorId) && userDataAfter(doctorId).role == 'doctor' &&
+        userDataAfter(doctorId).verified == false &&
+        userDataAfter(doctorId).get('verificationStatus', 'PENDING') == 'PENDING';
 
       allow update: if request.resource.data.keys().hasOnly([
-        'uid', 'name', 'specialization', 'qualifications', 'bio', 'fee', 'rating',
+        'uid', 'name', 'specialization', 'qualifications', 'yearsExperience', 'experienceRange', 'bio', 'fee', 'rating',
         'reviewCount', 'clinicId', 'clinicName', 'city', 'latitude', 'longitude',
-        'verified', 'active', 'availableSlots', 'photoUrl', 'createdAt'
+        'verified', 'verificationStatus', 'active', 'availableSlots', 'photoUrl', 'createdAt'
       ]) &&
         request.resource.data.uid == doctorId &&
         request.resource.data.createdAt == resource.data.createdAt &&
@@ -430,7 +445,9 @@ service cloud.firestore {
           (
             isSelf(doctorId) && isDoctorProfile(doctorId) &&
             request.resource.data.verified == resource.data.verified &&
-            request.resource.data.active == resource.data.active
+            request.resource.data.active == resource.data.active &&
+            request.resource.data.get('verificationStatus', 'PENDING') ==
+              resource.data.get('verificationStatus', 'PENDING')
           )
         );
 
@@ -848,6 +865,13 @@ service cloud.firestore {
     match /clinics/{clinicId} {
       allow read: if true;
       allow create, update, delete: if isAdmin();
+    }
+
+    // Verification decisions are written only by trusted Admin SDK functions.
+    // Administrators may inspect audit history; clients can never alter it.
+    match /admin_audit_logs/{auditId} {
+      allow read: if isAdmin();
+      allow create, update, delete: if false;
     }
 
     // ------------------------------------------------------------- default deny

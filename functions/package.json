@@ -11,6 +11,7 @@
     "lint": "eslint .",
     "serve": "firebase emulators:start --only functions,firestore",
     "deploy": "firebase deploy --only functions",
+    "bootstrap:admin": "node bootstrap-super-admin.js",
     "log": "firebase functions:log"
   },
   "dependencies": {

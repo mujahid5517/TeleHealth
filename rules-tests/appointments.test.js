@@ -21,6 +21,7 @@ const RULES_PATH = path.resolve(__dirname, '..', 'firestore.rules');
 const PATIENT = 'patient-001';
 const DOCTOR = 'doctor-001';
 const OTHER_PATIENT = 'patient-002';
+const ADMIN = 'admin-001';
 const APPT_1 = 'appointment-001';
 const APPT_2 = 'appointment-002';
 const BOOKED_APPT = 'appointment-booked';
@@ -80,6 +81,13 @@ async function main() {
       uid: OTHER_PATIENT, fullName: 'Other Patient', email: 'other@example.com', phone: '300',
       role: 'patient', verified: false, createdAt: now, updatedAt: now,
     });
+    await db.doc(`users/${ADMIN}`).set({
+      uid: ADMIN, fullName: 'Platform Admin', email: 'admin@example.com', phone: '400',
+      role: 'admin', verified: true, createdAt: now, updatedAt: now,
+    });
+    await db.doc('admin_audit_logs/audit-001').set({
+      doctorUid: DOCTOR, adminUid: ADMIN, previousStatus: 'PENDING', newStatus: 'APPROVED', decidedAt: now,
+    });
     await db.doc(`doctors/${DOCTOR}`).set({
       uid: DOCTOR, name: 'Doc Doctor', specialization: 'General', fee: 100,
       verified: true, active: true, availableSlots: 3, createdAt: now,
@@ -99,6 +107,89 @@ async function main() {
   const doctorDb = env.authenticatedContext(DOCTOR).firestore();
   const otherDb = env.authenticatedContext(OTHER_PATIENT).firestore();
   const guestDb = env.unauthenticatedContext().firestore();
+  const adminDb = env.authenticatedContext(ADMIN, { admin: true, superAdmin: true }).firestore();
+  const roleOnlyAdminDb = env.authenticatedContext(ADMIN).firestore();
+
+  try {
+    await assertSucceeds(adminDb.doc(`users/${PATIENT}`).get());
+    await assertSucceeds(adminDb.doc('admin_audit_logs/audit-001').get());
+    await assertFails(adminDb.doc('admin_audit_logs/audit-forged').set({ doctorUid: DOCTOR, adminUid: ADMIN }));
+    record('custom-claim administrator can inspect profiles and audit logs but cannot forge audit entries', true);
+  } catch (e) { record('custom-claim administrator can inspect profiles and audit logs but cannot forge audit entries', false, e.message); }
+
+  try {
+    await assertFails(roleOnlyAdminDb.doc(`users/${PATIENT}`).get());
+    await assertFails(roleOnlyAdminDb.doc('admin_audit_logs/audit-001').get());
+    record('Firestore role field alone does not grant administrator access', true);
+  } catch (e) { record('Firestore role field alone does not grant administrator access', false, e.message); }
+
+  try {
+    await assertFails(patientDb.doc('admin_audit_logs/audit-001').get());
+    await assertFails(doctorDb.doc('admin_audit_logs/audit-001').get());
+    await assertFails(patientDb.doc(`users/${ADMIN}`).get());
+    await assertFails(patientDb.doc(`users/${PATIENT}`).update({ role: 'admin' }));
+    record('patients and doctors cannot read administrator audit logs or the admin profile', true);
+  } catch (e) { record('patients and doctors cannot read administrator audit logs or the admin profile', false, e.message); }
+
+  // Registration paths: doctor profile and common user profile are a single
+  // atomic client batch, tied to the signed-in UID and initially pending.
+  const newDoctorId = 'doctor-register-001';
+  const newDoctorDb = env.authenticatedContext(newDoctorId).firestore();
+  try {
+    const batch = newDoctorDb.batch();
+    batch.set(newDoctorDb.doc(`users/${newDoctorId}`), {
+      uid: newDoctorId, fullName: 'New Doctor', email: 'new-doctor@example.com', phone: '+15550001111',
+      role: 'doctor', verified: false, verificationStatus: 'PENDING', specialization: 'Cardiology',
+      licenseNumber: 'LIC-100', qualifications: 'MD', yearsExperience: 8,
+      experienceRange: '6–10 years',
+      bio: 'Cardiologist', clinicId: 'City Hospital', createdAt: now, updatedAt: now,
+    });
+    batch.set(newDoctorDb.doc(`doctors/${newDoctorId}`), {
+      uid: newDoctorId, name: 'New Doctor', specialization: 'Cardiology', qualifications: 'MD',
+      yearsExperience: 8, bio: 'Cardiologist', clinicName: 'City Hospital', verified: false,
+      experienceRange: '6–10 years',
+      verificationStatus: 'PENDING', active: false, availableSlots: 0, createdAt: now,
+    });
+    await assertSucceeds(batch.commit());
+    const saved = await newDoctorDb.doc(`doctors/${newDoctorId}`).get();
+    record('doctor registration atomically saves UID-matched pending profiles',
+      saved.id === newDoctorId && saved.data().uid === newDoctorId && saved.data().verificationStatus === 'PENDING' &&
+      saved.data().experienceRange === '6–10 years');
+  } catch (e) { record('doctor registration atomically saves UID-matched pending profiles', false, e.message); }
+
+  try {
+    await assertFails(newDoctorDb.doc(`users/${newDoctorId}`).update({ verificationStatus: 'APPROVED', verified: true }));
+    await assertFails(newDoctorDb.doc(`doctors/${newDoctorId}`).update({ verificationStatus: 'APPROVED', verified: true, active: true }));
+    await assertFails(newDoctorDb.doc(`users/${newDoctorId}`).update({ role: 'admin' }));
+    record('doctor cannot self-approve or change own role to admin', true);
+  } catch (e) { record('doctor cannot self-approve or change own role to admin', false, e.message); }
+
+  try {
+    const batch = newDoctorDb.batch();
+    batch.set(newDoctorDb.doc('users/someone-else'), {
+      uid: 'someone-else', fullName: 'Impersonator', email: 'x@example.com', phone: '123',
+      role: 'admin', verified: false, createdAt: now, updatedAt: now,
+    });
+    await assertFails(batch.commit());
+    record('new account cannot register as admin or write a different UID', true);
+  } catch (e) { record('new account cannot register as admin or write a different UID', false, e.message); }
+
+  try {
+    await assertFails(patientDb.doc(`doctors/${newDoctorId}`).get());
+    record('patients cannot read pending doctor profile', true);
+  } catch (e) { record('patients cannot read pending doctor profile', false, e.message); }
+
+  try {
+    const newPatientId = 'patient-register-001';
+    const newPatientDb = env.authenticatedContext(newPatientId).firestore();
+    await assertSucceeds(newPatientDb.doc(`users/${newPatientId}`).set({
+      uid: newPatientId, fullName: 'New Patient', email: 'new-patient@example.com', phone: '+15550002222',
+      role: 'patient', verified: false, verificationStatus: '', yearsExperience: 0,
+      specialization: '', licenseNumber: '', qualifications: '', bio: '', clinicId: '', clinicName: '',
+      city: '', createdAt: now, updatedAt: now,
+    }));
+    record('patient self-registration remains allowed with the current profile model', true);
+  } catch (e) { record('patient self-registration remains allowed with the current profile model', false, e.message); }
 
   try {
     await assertSucceeds(patientDb.doc(`appointments/${APPT_1}`).get());

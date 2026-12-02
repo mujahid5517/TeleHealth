@@ -14,15 +14,26 @@ data class UserProfile(
     val phone: String = "",
     val role: String = Config.ROLE_PATIENT,
     val verified: Boolean = false,
+    val verificationStatus: String = "",
     val specialization: String = "",
     val licenseNumber: String = "",
     val qualifications: String = "",
+    val yearsExperience: Int = 0,
+    val experienceRange: String = "",
     val bio: String = "",
     val clinicId: String = "",
+    val clinicName: String = "",
     val city: String = "",
     val createdAt: Long = 0L,
     val updatedAt: Long = 0L
 )
+
+sealed interface AuthenticatedAccount {
+    val profile: UserProfile
+    data class Patient(override val profile: UserProfile) : AuthenticatedAccount
+    data class Doctor(override val profile: UserProfile, val doctor: com.jetbase.telehealth.data.Doctor, val status: String) : AuthenticatedAccount
+    data class Admin(override val profile: UserProfile) : AuthenticatedAccount
+}
 
 data class Doctor(
     val uid: String = "",
@@ -30,6 +41,8 @@ data class Doctor(
     val specialization: String = "",
     val qualifications: String = "",
     val bio: String = "",
+    val yearsExperience: Int = 0,
+    val experienceRange: String = "",
     val fee: Long = 0L,
     val rating: Double = 0.0,
     val reviewCount: Int = 0,
@@ -39,10 +52,64 @@ data class Doctor(
     val latitude: Double? = null,
     val longitude: Double? = null,
     val verified: Boolean = false,
+    val verificationStatus: String = Config.VERIFICATION_PENDING,
     val active: Boolean = true,
     val availableSlots: Int = 0,
     val photoUrl: String = "",
     val createdAt: Long = 0L
+)
+
+data class AdminDashboardSummary(
+    val totalPatients: Int = 0,
+    val totalDoctors: Int = 0,
+    val pendingApplications: Int = 0,
+    val approvedDoctors: Int = 0,
+    val rejectedApplications: Int = 0,
+    val recentActivity: List<AdminActivity> = emptyList()
+)
+
+data class AdminActivity(
+    val id: String = "",
+    val doctorUid: String = "",
+    val title: String = "",
+    val name: String = "",
+    val status: String = "",
+    val createdAt: Long = 0L
+)
+
+data class DoctorApplication(
+    val uid: String = "",
+    val fullName: String = "",
+    val email: String = "",
+    val phoneNumber: String = "",
+    val specialization: String = "",
+    val qualification: String = "",
+    val licenseNumber: String = "",
+    val experienceRange: String = "",
+    val hospital: String = "",
+    val biography: String = "",
+    val licenseDocumentUrl: String = "",
+    val createdAt: Long = 0L,
+    val verificationStatus: String = "PENDING"
+)
+
+data class AdminPatientSummary(
+    val uid: String = "",
+    val fullName: String = "",
+    val email: String = "",
+    val phoneNumber: String = "",
+    val city: String = "",
+    val createdAt: Long = 0L
+)
+
+data class DoctorVerificationAudit(
+    val id: String = "",
+    val doctorUid: String = "",
+    val adminUid: String = "",
+    val previousStatus: String = "",
+    val newStatus: String = "",
+    val decidedAt: Long = 0L,
+    val rejectionReason: String = ""
 )
 
 data class AvailabilitySlot(

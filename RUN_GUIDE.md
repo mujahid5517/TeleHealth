@@ -110,24 +110,39 @@ Notes:
 - Deployed functions use the Admin SDK and intentionally bypass client security rules.
 - Never put API keys, service-account JSON, passwords, or patient data in `functions/` source.
 
-## 6. Provision an administrator
+## 6. Initialize the first Super Admin
 
-The admin callable functions check `users/{uid}.role == 'admin'`. The app does not ship an admin UI, so provision one trusted account manually:
+Administrator access is authorized by the Firebase Authentication custom claim `admin: true`. Editing a Firestore role field does not grant administrator privileges. There is no public administrator registration in the Android app.
 
-1. Register/sign in a normal user in the app so an Auth user exists.
-2. In Firestore, open `users/{that-uid}` and set:
+The designated initial Super Admin UID is configured in `functions/bootstrap-config.js` as `fU9MUwHcKOMbEIBtH1bYLBiiNQy1`; the target project is `telehealth-1980a`, matching `app/google-services.json`. The UID is an account identifier, not a credential. Initialize it once:
 
-```json
-{
-  "role": "admin",
-  "verified": true,
-  "updatedAt": 1700000000000
-}
+1. Register a normal account in the app or use your existing Firebase Authentication account. This implementation does not choose or promote an account automatically.
+2. Confirm the account exists in Firebase Console → Authentication → Users and that its displayed UID matches the configured UID above. The setup script checks the account by UID; it does not use email to identify or promote an account.
+3. Install Node.js 20 dependencies with `npm install --prefix functions`. For later deployment, install Firebase CLI, run `firebase login`, and select `telehealth-1980a` with `firebase use --add`.
+4. Authenticate a trusted operator environment using Application Default Credentials (`gcloud auth application-default login`) with an identity authorized to update Firebase Auth custom claims and Firestore, or set `GOOGLE_APPLICATION_CREDENTIALS` to a protected service-account file. Never commit that file.
+5. Execute the Admin SDK setup script from the project root:
+
+```powershell
+npm --prefix functions run bootstrap:admin
 ```
 
-Keep the existing `uid`, `fullName`, `email`, and other fields. Do not grant `admin` to test accounts in a production project.
+The script reserves `_system/adminBootstrap`, creates/updates the matching `users/{uid}` admin profile, grants `admin: true` plus `superAdmin: true` via Firebase Admin SDK, and verifies that Auth persisted both claims. The one-time marker cannot be reused for another UID or rerun after completion. A same-UID retry is permitted only if the process was interrupted before completion. No Android callable accepts a UID for promotion.
+6. Sign out and back in (or force-refresh the ID token). Confirm the Firebase Auth user's custom claims show `admin: true`; do not treat the Firestore role field as proof of authorization. Remove any temporary credential file according to your organization's credential handling policy.
+7. Deploy the current rules and functions with `firebase deploy --only firestore:rules,firestore:indexes,storage,functions`. Existing installations must deploy these rules/functions before administrator operations will work.
 
-An administrator can then approve/revoke doctors by invoking `setDoctorVerification({ doctorUid: "<uid>" })` or `revokeDoctorVerification({ doctorUid: "<uid>" })` from a trusted authenticated admin client. Self-registered doctors remain `verified = false`, `active = false`, and invisible to the patient directory until approved.
+If the initial operator account is unavailable, do not manually alter `_system/adminBootstrap` or edit a Firestore role to promote another account. Use a controlled Firebase Admin SDK recovery procedure and preserve an audit trail.
+
+Once signed in with the configured claim, the app force-refreshes the ID token and opens the Admin Dashboard. Doctor approvals/rejections are callable server operations, require the claim, update doctor and user status, append an audit record, and notify the doctor. Doctor applicants remain pending and unavailable until a trusted administrator approves them. The bootstrap has not yet been run against the Firebase project in this workspace.
+
+### Authentication diagnostics
+
+The Android client writes structured sign-in stages to the `TeleHealthAuth` Logcat tag. It records the Auth UID, token refresh/admin-claim booleans, collection/document ID and existence, role/status, and Firebase exception code. It does not log passwords, ID tokens, service credentials, or profile contents. To inspect a device after installing the current APK, use:
+
+```powershell
+adb logcat -s TeleHealthAuth
+```
+
+The account recovery screen now carries the first resolver failure and shows a diagnostic code; Retry performs a fresh token refresh and profile resolution. Profile repairs require the deployed `recoverMyAccountProfile` callable, so deploy current Functions before retrying a missing/malformed profile.
 
 ## 7. Demo seed data (optional)
 
@@ -180,7 +195,7 @@ The script refuses to write to a real project unless `ALLOW_REAL_PROJECT_SEED=tr
 
 ## 10. Honest verification boundary
 
-At the time this guide was written, compilation, JVM unit tests, lint, and debug APK assembly passed locally, the Node/JSON files passed syntax/parse checks, and 14 appointment security-rule checks passed in the Firestore emulator (`rules-tests/`). The following were **not** verified: real Firebase project deployment, Cloud Function deployment, FCM delivery, Jitsi calls, Google Maps rendering, Health Connect sync, SMS/SOS delivery, and any production or clinical use. Use a dedicated development project before relying on any feature.
+At the time this guide was written, compilation, JVM unit tests, lint, and debug APK assembly passed locally, the Node/JSON files passed syntax/parse checks, and the Firestore emulator checks passed in `rules-tests/`. The following were **not** verified: real Firebase project deployment, Cloud Function deployment, FCM delivery, Jitsi calls, Google Maps rendering, Health Connect sync, SMS/SOS delivery, and any production or clinical use. Use a dedicated development project before relying on any feature.
 
 ## 11. Runtime troubleshooting: `PERMISSION_DENIED`
 
@@ -198,6 +213,10 @@ The emulator also caught a separate local defect: `getAfter(path).exists` is not
    ```
 
 3. In the Firebase console, open **Firestore Database → Rules** and confirm **Last published** is recent and the rules contain `allow get: if isSelf(userId)` for `users/{userId}`.
-4. Sign out and back in (or clear app data) so listeners re-run with the deployed rules. Failed signups no longer leave orphan Auth accounts: the app deletes the new account when its Firestore profile write fails.
+4. Sign out and back in (or clear app data) so listeners re-run with the deployed rules. Patient signup removes its Auth account if the user profile write fails. Doctor signup writes `users/{uid}` and `doctors/{uid}` atomically; if Firestore denies that batch, the app keeps the Auth account and offers a profile-save retry rather than hiding the partial registration.
 5. After deployment, verify signup, the home screen, and a medication/vitals write on the device. Appointment listeners wait for Auth before attaching; permission errors are logged, shown as a retryable error banner, and never emitted as fake appointment data.
-6. Re-run `npm test --prefix rules-tests` after any future rules edit; it covers patient/doctor reads, booking, cancellation/rejection, ownership protection, and server-only confirmation.
+6. Re-run `npm test --prefix rules-tests` after any future rules edit; it covers patient/doctor registration, verification ownership, pending-profile privacy, booking, cancellation/rejection, and server-only confirmation.
+
+### Doctor verification
+
+Doctor registration creates private `users/{uid}` and `doctors/{uid}` profiles with `verificationStatus: PENDING`, `verified: false`, and `active: false`. The Admin Dashboard calls claim-protected Cloud Functions to approve or reject applications. Each decision updates both profiles, writes an administrator audit record, and sends an in-app/push notification when the doctor has a registered FCM token. Pending/rejected doctors remain unavailable and invisible in discovery. Deploy both the Firestore rules and Cloud Functions before testing against Firebase.

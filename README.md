@@ -85,11 +85,11 @@ The following commands were run successfully in this workspace:
 | `.\gradlew.bat assembleDebug --console=plain --no-daemon` | PASS |
 | `node --check functions/index.js` and `node --check functions/seed.js` | PASS |
 | `firestore.indexes.json` and `firebase.json` JSON parse | PASS |
-| `npm test` in `rules-tests/` (Firestore emulator) | PASS — 14/14 appointment rule checks |
+| `npm test` in `rules-tests/` (Firestore emulator) | PASS - includes registration and verification rule checks |
 
 **Not verified:** real Firebase project deployment, Cloud Function deployment, FCM delivery, Jitsi calls, Health Connect synchronization, Maps rendering, and SMS delivery. Firestore security-rule enforcement for appointments was verified in the local emulator, not against the live project.
 
-**Device observation (2026-11-28):** Firebase Auth initialized and an account was created, but Firestore returned `PERMISSION_DENIED` for `users/{uid}` writes and for self-owned `appointments`, `notifications`, `medications`, and `vital_readings` listeners. The checked-in rules allow those self-owned operations (the patient and doctor appointment queries are proven by `rules-tests/`), so the deployed rules on project `telehealth-1980a` are stale or default-deny. The emulator also exposed a separate local rules bug: `getAfter(path).exists` is invalid Rules syntax and broke booking transactions; it was replaced with `existsAfter(path)`. Listener failures are now non-fatal (empty data plus a retryable error banner), and signup removes the Auth account if the Firestore profile write fails. A full sign-in/home flow is still unverified until the corrected rules are deployed to the same project used by `google-services.json`.
+**Device observation (2026-11-28):** Firebase Auth initialized and an account was created, but Firestore returned `PERMISSION_DENIED` for `users/{uid}` writes and for self-owned `appointments`, `notifications`, `medications`, and `vital_readings` listeners. The checked-in rules allow those self-owned operations (the patient and doctor appointment queries are proven by `rules-tests/`), so the deployed rules on project `telehealth-1980a` are stale or default-deny. The emulator also exposed a separate local rules bug: `getAfter(path).exists` is invalid Rules syntax and broke booking transactions; it was replaced with `existsAfter(path)`. Listener failures are now non-fatal (empty data plus a retryable error banner), and doctor signup now atomically creates both UID-matched profiles while retaining the Auth account with an explicit retry if Firestore denies profile creation. A full sign-in/home flow is still unverified until the corrected rules are deployed to the same project used by `google-services.json`.
 
 ## Known limitations
 

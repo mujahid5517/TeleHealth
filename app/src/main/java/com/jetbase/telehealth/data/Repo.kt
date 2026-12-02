@@ -35,6 +35,18 @@ sealed interface AuthState {
     data object SignedOut : AuthState
 }
 
+/** Legacy numeric compatibility; the selected exact range is stored separately. */
+private fun experienceYearsApproximation(range: String): Int = when (range) {
+    "Less than 1 year" -> 0
+    "1–2 years" -> 1
+    "3–5 years" -> 3
+    "6–10 years" -> 6
+    "11–15 years" -> 11
+    "16–20 years" -> 16
+    "More than 20 years" -> 21
+    else -> 0
+}
+
 interface TeleHealthRepository {
     fun authState(): Flow<AuthState>
     fun currentUid(): String?
@@ -51,10 +63,28 @@ interface TeleHealthRepository {
     suspend fun registerPatient(name: String, email: String, password: String, phone: String): Result<Unit>
     suspend fun registerDoctor(
         name: String, email: String, password: String, phone: String,
-        specialization: String, licenseNumber: String, qualifications: String
+        specialization: String, licenseNumber: String, qualifications: String,
+        yearsExperience: String = "", hospital: String = "", biography: String = ""
     ): Result<Unit>
+    suspend fun retryDoctorProfile(
+        name: String, email: String, phone: String, specialization: String,
+        licenseNumber: String, qualifications: String, yearsExperience: String,
+        hospital: String, biography: String
+    ): Result<Unit>
+    suspend fun getMyProfile(): Result<UserProfile?>
+    suspend fun resolveAuthenticatedAccount(): Result<AuthenticatedAccount>
+    suspend fun isCurrentUserAdmin(): Result<Boolean>
+    suspend fun getAdminDashboard(): Result<AdminDashboardSummary>
+    suspend fun getDoctorApplications(status: String): Result<List<DoctorApplication>>
+    suspend fun getDoctorApplication(doctorUid: String): Result<DoctorApplication>
+    suspend fun getAdminPatients(): Result<List<AdminPatientSummary>>
+    suspend fun reviewDoctorApplication(doctorUid: String, approved: Boolean, reason: String = ""): Result<Unit>
+    suspend fun getDoctorVerificationAudit(doctorUid: String): Result<List<DoctorVerificationAudit>>
     suspend fun login(email: String, password: String): Result<Unit>
     suspend fun sendPasswordReset(email: String): Result<Unit>
+    fun currentEmail(): String?
+    suspend fun sendEmailVerification(): Result<Unit>
+    suspend fun refreshEmailVerification(): Result<Boolean>
     fun logout()
     suspend fun updateProfile(profile: UserProfile): Result<Unit>
     fun observeMyProfile(): Flow<UserProfile?>
@@ -208,45 +238,350 @@ class FirebaseRepository(
 
     override suspend fun registerDoctor(
         name: String, email: String, password: String, phone: String,
-        specialization: String, licenseNumber: String, qualifications: String
+        specialization: String, licenseNumber: String, qualifications: String,
+        yearsExperience: String, hospital: String, biography: String
     ): Result<Unit> = runCatching {
         require(name.isNotBlank()) { "Enter your full name." }
         require(specialization.isNotBlank()) { "Enter your specialization." }
         require(licenseNumber.isNotBlank()) { "Enter your license number." }
+        require(qualifications.isNotBlank()) { "Select your medical qualification." }
+        require(yearsExperience in EXPERIENCE_RANGES) { "Select your years of experience." }
+        require(biography.isNotBlank()) { "Select or enter a professional biography." }
         val created = auth.createUserWithEmailAndPassword(email.trim(), password).await()
         val uid = created.user?.uid ?: error("Account could not be created.")
         try {
-            val now = System.currentTimeMillis()
-            val profile = UserProfile(
-                uid = uid, fullName = name.trim(), email = email.trim(), phone = phone.trim(),
-                role = Config.ROLE_DOCTOR, verified = false, specialization = specialization.trim(),
-                licenseNumber = licenseNumber.trim(), qualifications = qualifications.trim(),
-                createdAt = now, updatedAt = now
-            )
-            db.collection(Config.COLLECTION_USERS).document(uid).set(profile).await()
-            db.collection(Config.COLLECTION_DOCTORS).document(uid).set(
-                Doctor(
-                    uid = uid, name = name.trim(), specialization = specialization.trim(),
-                    qualifications = qualifications.trim(), verified = false, active = false,
-                    createdAt = now
-                )
-            ).await()
-            created.user?.updateProfile(UserProfileChangeRequest.Builder().setDisplayName(name.trim()).build())?.await()
-            updateFcmTokenFor(uid)
+            writeDoctorProfiles(uid, name, email, phone, specialization, licenseNumber,
+                qualifications, yearsExperience, hospital, biography)
         } catch (t: Throwable) {
-            rollbackSignup(uid)
-            throw t
+            throw DoctorProfileSaveException(uid, t)
+        }
+        runCatching {
+            created.user?.updateProfile(UserProfileChangeRequest.Builder().setDisplayName(name.trim()).build())?.await()
+        }
+        updateFcmTokenFor(uid)
+    }
+
+    private suspend fun writeDoctorProfiles(
+        uid: String, name: String, email: String, phone: String, specialization: String,
+        licenseNumber: String, qualifications: String, yearsExperience: String,
+        hospital: String, biography: String
+    ) {
+        require(auth.currentUser?.uid == uid) { "Sign in with the account being registered, then retry profile setup." }
+        require(specialization.isNotBlank()) { "Enter your specialization." }
+        require(licenseNumber.isNotBlank()) { "Enter your license number." }
+        require(qualifications.isNotBlank()) { "Select your medical qualification." }
+        require(yearsExperience in EXPERIENCE_RANGES) { "Select your years of experience." }
+        require(biography.isNotBlank()) { "Select or enter a professional biography." }
+        val now = System.currentTimeMillis()
+        val user = UserProfile(
+            uid = uid, fullName = name.trim(), email = email.trim(), phone = phone.trim(),
+            role = Config.ROLE_DOCTOR, verified = false,
+            verificationStatus = Config.VERIFICATION_PENDING,
+            specialization = specialization.trim(), licenseNumber = licenseNumber.trim(),
+            qualifications = qualifications.trim(), yearsExperience = experienceYearsApproximation(yearsExperience),
+            experienceRange = yearsExperience.trim(),
+            bio = biography.trim(), clinicName = hospital.trim(), createdAt = now, updatedAt = now
+        )
+        val doctor = Doctor(
+            uid = uid, name = name.trim(), specialization = specialization.trim(),
+            qualifications = qualifications.trim(), yearsExperience = experienceYearsApproximation(yearsExperience),
+            experienceRange = yearsExperience.trim(),
+            bio = biography.trim(), clinicName = hospital.trim(), verified = false,
+            verificationStatus = Config.VERIFICATION_PENDING, active = false,
+            availableSlots = 0, createdAt = now
+        )
+        val batch = db.batch()
+        batch.set(db.collection(Config.COLLECTION_USERS).document(uid), user)
+        batch.set(db.collection(Config.COLLECTION_DOCTORS).document(uid), doctor)
+        batch.commit().await()
+    }
+
+    override suspend fun retryDoctorProfile(
+        name: String, email: String, phone: String, specialization: String,
+        licenseNumber: String, qualifications: String, yearsExperience: String,
+        hospital: String, biography: String
+    ): Result<Unit> = runCatching {
+        val uid = requireUid()
+        // A client can lose the response after Firestore committed the atomic
+        // batch. Treat that retry as success without rewriting timestamps or
+        // potentially overwriting a verification decision made in the meantime.
+        val userRef = db.collection(Config.COLLECTION_USERS).document(uid)
+        val doctorRef = db.collection(Config.COLLECTION_DOCTORS).document(uid)
+        val existing = userRef.get().await()
+        val existingDoctor = doctorRef.get().await()
+        if (existing.exists() && existingDoctor.exists() &&
+            existing.getString("uid") == uid && existing.getString("role") == Config.ROLE_DOCTOR &&
+            existingDoctor.getString("uid") == uid
+        ) return@runCatching
+        writeDoctorProfiles(uid, name, email, phone, specialization, licenseNumber,
+            qualifications, yearsExperience, hospital, biography)
+    }
+
+    override suspend fun getMyProfile(): Result<UserProfile?> = runCatching {
+        val uid = requireUid()
+        profileOnce(uid)
+    }
+
+    override suspend fun resolveAuthenticatedAccount(): Result<AuthenticatedAccount> = runCatching {
+        var stage = "auth_user"
+        var diagnosticUid = "unavailable"
+        try {
+        val user = auth.currentUser ?: error("Your sign-in session has ended. Sign in again.")
+        val uid = user.uid
+        diagnosticUid = uid
+        Log.i(AUTH_DIAGNOSTICS, "stage=auth_user result=success uid=$uid")
+        stage = "id_token_refresh"
+        val claims = user.getIdToken(true).await().claims
+        val hasAdminClaim = claims["admin"] == true
+        val isDesignatedAdmin = uid == Config.INITIAL_SUPER_ADMIN_UID
+        Log.i(AUTH_DIAGNOSTICS, "stage=id_token_refresh result=success uid=$uid adminClaim=$hasAdminClaim designatedAdmin=$isDesignatedAdmin")
+        if (hasAdminClaim && !isDesignatedAdmin) {
+            error("This account has an administrator claim but is not the configured initial administrator. Access was denied.")
+        }
+        if (isDesignatedAdmin && !hasAdminClaim) {
+            stage = "admin_claim_authorization"
+            error("Administrator access is not initialized: Firebase Auth custom claim admin=true is missing for the configured Super Admin UID. Run the trusted bootstrap first.")
+        }
+
+        val users = db.collection(Config.COLLECTION_USERS)
+        val doctors = db.collection(Config.COLLECTION_DOCTORS)
+        stage = "user_profile_lookup"
+        Log.i(AUTH_DIAGNOSTICS, "stage=$stage uid=$uid collection=${Config.COLLECTION_USERS} documentId=$uid")
+        var userSnapshot = users.document(uid).get().await()
+        var rawRole = userSnapshot.getString("role")?.trim()?.lowercase().orEmpty()
+        Log.i(AUTH_DIAGNOSTICS, "stage=$stage uid=$uid exists=${userSnapshot.exists()} role=${rawRole.ifBlank { "missing" }}")
+
+        // The claim is the authority. Repairing a missing/malformed Admin profile
+        // is only possible after the trusted claim and configured UID both match.
+        if (hasAdminClaim && (!userSnapshot.exists() || rawRole != Config.ROLE_ADMIN ||
+                userSnapshot.getString("role") != Config.ROLE_ADMIN ||
+                userSnapshot.getString("uid")?.let { it != uid } == true)) {
+            stage = "admin_profile_recovery"
+            recoverAuthenticatedProfile()
+            stage = "user_profile_lookup_after_recovery"
+            userSnapshot = users.document(uid).get().await()
+            rawRole = userSnapshot.getString("role")?.trim()?.lowercase().orEmpty()
+        }
+
+        if (!userSnapshot.exists() || rawRole.isBlank() || userSnapshot.getString("role") != rawRole ||
+            userSnapshot.getString("uid") != uid) {
+            stage = "account_profile_recovery"
+            recoverAuthenticatedProfile()
+            stage = "user_profile_lookup_after_recovery"
+            userSnapshot = users.document(uid).get().await()
+            rawRole = userSnapshot.getString("role")?.trim()?.lowercase().orEmpty()
+        } else if (userSnapshot.getString("fullName").isNullOrBlank() ||
+            userSnapshot.getString("email").isNullOrBlank() ||
+            (!user.email.isNullOrBlank() && !userSnapshot.getString("email").equals(user.email, ignoreCase = true))) {
+            stage = "account_profile_field_recovery"
+            recoverAuthenticatedProfile()
+            stage = "user_profile_lookup_after_recovery"
+            userSnapshot = users.document(uid).get().await()
+            rawRole = userSnapshot.getString("role")?.trim()?.lowercase().orEmpty()
+        }
+
+        if (!userSnapshot.exists()) error("Your ${roleLabel(claims)} profile is missing at users/$uid. Profile recovery did not complete.")
+        stage = "user_profile_validation"
+        val profile = userSnapshot.toObject(UserProfile::class.java)
+            ?: error("Your account profile is malformed. Contact support to repair it.")
+        Log.i(AUTH_DIAGNOSTICS, "stage=$stage uid=$uid uidMatches=${profile.uid == uid} role=${userSnapshot.getString("role") ?: "missing"} fullNamePresent=${profile.fullName.isNotBlank()} emailPresent=${profile.email.isNotBlank()}")
+        if (profile.uid != uid) {
+            error("Your account profile UID does not match your authenticated UID. The account was not modified.")
+        }
+        val normalizedRole = userSnapshot.getString("role")?.trim()?.lowercase().orEmpty()
+
+        if (hasAdminClaim) {
+            stage = "admin_profile_authorization"
+            if (normalizedRole != Config.ROLE_ADMIN) {
+                error("The authorized administrator profile could not be restored. Contact the Firebase project administrator.")
+            }
+            stage = "role_resolution_admin"
+            return@runCatching AuthenticatedAccount.Admin(profile)
+        }
+        if (normalizedRole == Config.ROLE_ADMIN) {
+            error("This profile is marked ADMIN but its trusted Firebase administrator claim is missing. Admin access was denied; run the secure bootstrap or contact support.")
+        }
+
+        when (normalizedRole) {
+            Config.ROLE_PATIENT -> {
+                stage = "patient_profile_validation"
+                val doctorSnapshot = doctors.document(uid).get().await()
+                if (doctorSnapshot.exists()) error("Patient and doctor profiles conflict for this account. Contact support; no records were changed.")
+                AuthenticatedAccount.Patient(profile)
+            }
+            Config.ROLE_DOCTOR -> {
+                stage = "doctor_profile_lookup"
+                Log.i(AUTH_DIAGNOSTICS, "stage=$stage uid=$uid collection=${Config.COLLECTION_DOCTORS} documentId=$uid")
+                var doctorSnapshot = doctors.document(uid).get().await()
+                Log.i(AUTH_DIAGNOSTICS, "stage=$stage uid=$uid exists=${doctorSnapshot.exists()}")
+                if (!doctorSnapshot.exists() || doctorSnapshot.getString("uid")?.let { it != uid } == true) {
+                    stage = "doctor_profile_recovery"
+                    recoverAuthenticatedProfile()
+                    stage = "doctor_profile_lookup_after_recovery"
+                    userSnapshot = users.document(uid).get().await()
+                    doctorSnapshot = doctors.document(uid).get().await()
+                }
+                if (!doctorSnapshot.exists()) error("Your doctor profile is missing at doctors/$uid. Recovery could not complete; your account was not recreated.")
+                val doctor = doctorSnapshot.toObject(Doctor::class.java)
+                    ?: error("Your doctor profile is malformed. Contact support to repair it.")
+                if (doctorSnapshot.getString("uid")?.let { it != uid } == true) {
+                    error("Your doctor profile UID does not match your authenticated UID. The account was not modified.")
+                }
+                val status = when {
+                    doctor.verificationStatus == Config.VERIFICATION_REJECTED -> Config.VERIFICATION_REJECTED
+                    doctor.verificationStatus == Config.VERIFICATION_APPROVED && doctor.verified && doctor.active -> Config.VERIFICATION_APPROVED
+                    else -> Config.VERIFICATION_PENDING
+                }
+                stage = "role_resolution_doctor"
+                Log.i(AUTH_DIAGNOSTICS, "stage=$stage uid=$uid role=doctor verificationStatus=$status")
+                AuthenticatedAccount.Doctor(profile, doctor, status)
+            }
+            else -> error("Your account has an unsupported role. Contact support to repair it.")
+        }
+        } catch (failure: Throwable) {
+            Log.e(AUTH_DIAGNOSTICS, "stage=$stage uid=$diagnosticUid code=${failure.authDiagnosticCode()}")
+            throw failure
+        }
+    }.onSuccess { account ->
+        val role = when (account) {
+            is AuthenticatedAccount.Patient -> Config.ROLE_PATIENT
+            is AuthenticatedAccount.Doctor -> Config.ROLE_DOCTOR
+            is AuthenticatedAccount.Admin -> Config.ROLE_ADMIN
+        }
+        Log.i(AUTH_DIAGNOSTICS, "stage=role_resolution result=success uid=${account.profile.uid} role=$role")
+    }
+
+    private suspend fun recoverAuthenticatedProfile() {
+        val uid = currentUid() ?: error("Your sign-in session has ended.")
+        Log.i(AUTH_DIAGNOSTICS, "stage=profile_recovery result=started uid=$uid function=recoverMyAccountProfile")
+        try {
+            functions.getHttpsCallable("recoverMyAccountProfile").call().await()
+            Log.i(AUTH_DIAGNOSTICS, "stage=profile_recovery result=success uid=$uid")
+        } catch (failure: Throwable) {
+            Log.e(AUTH_DIAGNOSTICS, "stage=profile_recovery result=failure uid=$uid code=${failure.authDiagnosticCode()}")
+            throw failure
         }
     }
 
+    private fun roleLabel(claims: Map<String, Any>): String = when {
+        claims["admin"] == true -> "administrator"
+        else -> "account"
+    }
+
+    override suspend fun isCurrentUserAdmin(): Result<Boolean> = runCatching {
+        val user = auth.currentUser ?: return@runCatching false
+        val claims = user.getIdToken(true).await().claims
+        val allowed = user.uid == Config.INITIAL_SUPER_ADMIN_UID && claims["admin"] == true
+        Log.i(AUTH_DIAGNOSTICS, "stage=admin_authorization uid=${user.uid} adminClaim=${claims["admin"] == true} designatedAdmin=${user.uid == Config.INITIAL_SUPER_ADMIN_UID} result=$allowed")
+        allowed
+    }
+
+    override suspend fun getAdminDashboard(): Result<AdminDashboardSummary> = runCatching {
+        val payload = functions.getHttpsCallable("getAdminDashboard").call().await().data.asMap()
+        AdminDashboardSummary(
+            totalPatients = payload.int("totalPatients"),
+            totalDoctors = payload.int("totalDoctors"),
+            pendingApplications = payload.int("pendingApplications"),
+            approvedDoctors = payload.int("approvedDoctors"),
+            rejectedApplications = payload.int("rejectedApplications"),
+            recentActivity = payload.list("recentActivity").mapNotNull { it.asNullableMap() }.map { item ->
+                AdminActivity(
+                    id = item.string("id"), doctorUid = item.string("doctorUid"),
+                    title = item.string("title"), name = item.string("name"),
+                    status = item.string("status"), createdAt = item.long("createdAt")
+                )
+            }
+        )
+    }
+
+    override suspend fun getDoctorApplications(status: String): Result<List<DoctorApplication>> = runCatching {
+        require(status == Config.VERIFICATION_PENDING || status == Config.VERIFICATION_APPROVED) {
+            "Unsupported doctor application status."
+        }
+        val payload = functions.getHttpsCallable("listDoctorApplications")
+            .call(mapOf("status" to status)).await().data.asList()
+        payload.mapNotNull { it.asNullableMap() }.map(::doctorApplicationFromMap)
+    }
+
+    override suspend fun getDoctorApplication(doctorUid: String): Result<DoctorApplication> = runCatching {
+        require(doctorUid.isNotBlank()) { "Doctor account not found." }
+        val payload = functions.getHttpsCallable("getDoctorApplication")
+            .call(mapOf("doctorUid" to doctorUid)).await().data.asMap()
+        doctorApplicationFromMap(payload)
+    }
+
+    override suspend fun getAdminPatients(): Result<List<AdminPatientSummary>> = runCatching {
+        functions.getHttpsCallable("listAdminPatients").call().await().data.asList()
+            .mapNotNull { it.asNullableMap() }
+            .map { item ->
+                AdminPatientSummary(
+                    uid = item.string("uid"), fullName = item.string("fullName"),
+                    email = item.string("email"), phoneNumber = item.string("phoneNumber"),
+                    city = item.string("city"), createdAt = item.long("createdAt")
+                )
+            }
+    }
+
+    override suspend fun reviewDoctorApplication(
+        doctorUid: String, approved: Boolean, reason: String
+    ): Result<Unit> = runCatching {
+        require(doctorUid.isNotBlank()) { "Doctor account not found." }
+        if (approved) {
+            functions.getHttpsCallable("setDoctorVerification")
+                .call(mapOf("doctorUid" to doctorUid)).await()
+        } else {
+            require(reason.trim().length >= 5) { "Enter a rejection reason of at least 5 characters." }
+            functions.getHttpsCallable("rejectDoctorApplication")
+                .call(mapOf("doctorUid" to doctorUid, "reason" to reason.trim())).await()
+        }
+    }
+
+    override suspend fun getDoctorVerificationAudit(
+        doctorUid: String
+    ): Result<List<DoctorVerificationAudit>> = runCatching {
+        functions.getHttpsCallable("listDoctorVerificationAudit")
+            .call(mapOf("doctorUid" to doctorUid)).await().data.asList()
+            .mapNotNull { it.asNullableMap() }
+            .map { item ->
+                DoctorVerificationAudit(
+                    id = item.string("id"), doctorUid = item.string("doctorUid"),
+                    adminUid = item.string("adminUid"), previousStatus = item.string("previousStatus"),
+                    newStatus = item.string("newStatus"), decidedAt = item.long("decidedAt"),
+                    rejectionReason = item.string("rejectionReason")
+                )
+            }
+    }
+
+    class DoctorProfileSaveException(val uid: String, cause: Throwable) :
+        Exception("Your sign-in account was created, but the doctor profile could not be saved. Retry profile setup.", cause)
+
     override suspend fun login(email: String, password: String): Result<Unit> = runCatching {
-        auth.signInWithEmailAndPassword(email.trim(), password).await()
-        currentUid()?.let { updateFcmTokenFor(it) }
+        Log.i(AUTH_DIAGNOSTICS, "stage=firebase_auth_sign_in result=started")
+        val result = auth.signInWithEmailAndPassword(email.trim(), password).await()
+        val uid = result.user?.uid
+        Log.i(AUTH_DIAGNOSTICS, "stage=firebase_auth_sign_in result=success uid=${uid ?: "missing"}")
+        uid?.let { updateFcmTokenFor(it) }
+        Unit
+    }.onFailure { failure ->
+        Log.e(AUTH_DIAGNOSTICS, "stage=firebase_auth_sign_in result=failure code=${failure.authDiagnosticCode()}")
     }
 
     override suspend fun sendPasswordReset(email: String): Result<Unit> = runCatching {
         require(isValidEmail(email)) { "Enter a valid email address." }
         auth.sendPasswordResetEmail(email.trim()).await()
+    }
+
+    override fun currentEmail(): String? = auth.currentUser?.email
+
+    override suspend fun sendEmailVerification(): Result<Unit> = runCatching {
+        val user = auth.currentUser ?: error("Sign in to verify your email address.")
+        user.sendEmailVerification().await()
+    }
+
+    override suspend fun refreshEmailVerification(): Result<Boolean> = runCatching {
+        val user = auth.currentUser ?: error("Your session has ended. Sign in again.")
+        user.reload().await()
+        auth.currentUser?.isEmailVerified == true
     }
 
     override fun logout() = auth.signOut()
@@ -952,3 +1287,42 @@ class FirebaseRepository(
         ).await()
     }
 }
+
+private val EXPERIENCE_RANGES = setOf(
+    "Less than 1 year", "1–2 years", "3–5 years", "6–10 years",
+    "11–15 years", "16–20 years", "More than 20 years"
+)
+
+private const val AUTH_DIAGNOSTICS = "TeleHealthAuth"
+
+private fun Throwable.authDiagnosticCode(): String = when (this) {
+    is com.google.firebase.auth.FirebaseAuthException -> errorCode.ifBlank { "FIREBASE_AUTH_ERROR" }
+    is FirebaseFirestoreException -> code.name
+    is com.google.firebase.functions.FirebaseFunctionsException -> code.name
+    is java.net.UnknownHostException -> "NETWORK_DNS_FAILURE"
+    is java.io.IOException -> "NETWORK_IO_FAILURE"
+    else -> when {
+        message.orEmpty().contains("administrator", ignoreCase = true) && message.orEmpty().contains("claim", ignoreCase = true) -> "ADMIN_CLAIM_MISSING_OR_MISMATCHED"
+        message.orEmpty().contains("different document ID", ignoreCase = true) -> "PROFILE_DOCUMENT_ID_MISMATCH"
+        message.orEmpty().contains("profile is missing", ignoreCase = true) -> "PROFILE_DOCUMENT_MISSING"
+        message.orEmpty().contains("doctor profile", ignoreCase = true) -> "DOCTOR_PROFILE_INVALID"
+        else -> this::class.java.simpleName.ifBlank { "UNKNOWN_AUTH_FAILURE" }
+    }
+}
+
+private fun Any?.asMap(): Map<String, Any?> = this as? Map<String, Any?> ?: emptyMap()
+private fun Any?.asNullableMap(): Map<String, Any?>? = this as? Map<String, Any?>
+private fun Any?.asList(): List<Any?> = this as? List<Any?> ?: emptyList()
+private fun Map<String, Any?>.string(key: String): String = this[key] as? String ?: ""
+private fun Map<String, Any?>.list(key: String): List<Any?> = this[key].asList()
+private fun Map<String, Any?>.long(key: String): Long = (this[key] as? Number)?.toLong() ?: 0L
+private fun Map<String, Any?>.int(key: String): Int = (this[key] as? Number)?.toInt() ?: 0
+
+private fun doctorApplicationFromMap(item: Map<String, Any?>) = DoctorApplication(
+    uid = item.string("uid"), fullName = item.string("fullName"), email = item.string("email"),
+    phoneNumber = item.string("phoneNumber"), specialization = item.string("specialization"),
+    qualification = item.string("qualification"), licenseNumber = item.string("licenseNumber"),
+    experienceRange = item.string("experienceRange"), hospital = item.string("hospital"),
+    biography = item.string("biography"), licenseDocumentUrl = item.string("licenseDocumentUrl"),
+    createdAt = item.long("createdAt"), verificationStatus = item.string("verificationStatus")
+)
